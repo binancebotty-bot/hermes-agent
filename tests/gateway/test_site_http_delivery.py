@@ -28,10 +28,26 @@ def test_missing_and_wrong_bearer_refused(tmp_path):
     _run(tmp_path, "rejected")
 
 
+def test_site_key_refuses_foreign_api_session(tmp_path):
+    _run(tmp_path, "foreign-api")
+
+
+def test_site_key_refuses_api_model_override(tmp_path):
+    _run(tmp_path, "api-override")
+
+
+def test_ordinary_key_preserves_bot_chat_handoff(tmp_path):
+    _run(tmp_path, "ordinary-handoff")
+
+
+def test_ordinary_api_session_still_runs(tmp_path):
+    _run(tmp_path, "ordinary-api")
+
+
 async def _probe(mode):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
-    from gateway.config import PlatformConfig
+    from gateway.config import Platform, PlatformConfig
     from gateway.owner_identity import host_owner_subject
     from gateway.platforms.api_server import APIServerAdapter
     from gateway.run import GatewayRunner
@@ -59,10 +75,46 @@ async def _probe(mode):
     assert store.sessions.get(sid) is not None
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": ordinary}))
     adapter.gateway_runner = runner
+    runner.adapters[Platform.API_SERVER] = adapter
+    if mode == "ordinary-handoff":
+        async def handoff(ctx):
+            assert ctx["session_id"] == sid and ctx.get("peer_only") is True
+            return web.json_response({"handoff": True})
+        adapter._answer_through_live_bot_chat = handoff
     app = web.Application(middlewares=[adapter._make_profile_prefix_middleware()])
+    app.router.add_post("/api/sessions", adapter._handle_create_session)
     app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
     path, marker = f"/api/sessions/{sid}/chat", "WS_SHARED_SITE_HTTP_PERSIST"
     async with TestClient(TestServer(app)) as client:
+        if mode == "ordinary-handoff":
+            r = await client.post(path, json={"message": marker},
+                                  headers={"Authorization": "Bearer " + ordinary})
+            assert r.status == 200, await r.text()
+            assert await r.json() == {"handoff": True}
+            assert not store.admissions.list(session_id=sid, pending_only=False)
+            return
+        if mode in ("foreign-api", "api-override", "ordinary-api"):
+            api_sid = "api-foreign-site-fixture"
+            r = await client.post("/api/sessions", json={"id": api_sid},
+                                  headers={"Authorization": "Bearer " + ordinary})
+            assert r.status == 201, await r.text()
+            before = store.sessions.get(api_sid)
+            assert before is not None and before.source == "api_server"
+            body = {"message": marker}
+            if mode == "api-override":
+                body.update(model="unapproved-model", require_model_lock=True)
+            r = await client.post(f"/api/sessions/{api_sid}/chat", json=body,
+                                  headers={"Authorization": "Bearer " + (
+                                      ordinary if mode == "ordinary-api" else key)})
+            if mode == "ordinary-api":
+                assert r.status == 200, await r.text()
+                assert (await r.json())["object"] == "hermes.session.chat.completion"
+            else:
+                assert r.status == 403, await r.text()
+                assert store.sessions.get(api_sid).model_config == before.model_config
+                assert not store.admissions.list(session_id=api_sid, pending_only=False)
+                assert not await store.aio.messages.read_conversation(api_sid)
+            return
         if mode == "rejected":
             for headers in ({}, {"Authorization": "Bearer wrong-token"}):
                 r = await client.post(path, json={"message": marker}, headers=headers)

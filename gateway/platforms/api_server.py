@@ -2844,11 +2844,25 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return None, err
         # Both chat handlers return the prelude response before any Bot Chat
         # handoff or API execution. A non-API session has exactly one writer.
+        subject = self._site_owner_subject(request)
+        if subject is not None and session["source"] == "api_server":
+            # API-created rows have no Site owner binding. Do not reach model-lock
+            # persistence or agent execution with the Site credential.
+            return None, _error_response(
+                "Site credential cannot access API-origin sessions", 403, code="permission_denied")
         if session["source"] != "api_server":
-            subject = self._site_owner_subject(request)
             if subject is None:
-                return None, _error_response(
-                    "Owner credential required", 403, code="permission_denied")
+                # Ordinary API keys retain the canonical Bot Chat handoff only;
+                # absent a live canonical owner, do not run a second writer.
+                try:
+                    turn_author = _request_turn_author(body)
+                except ValueError as exc:
+                    return None, _error_response(str(exc), 400, code="invalid_author")
+                return {
+                    "gateway_session_key": gateway_session_key, "session_id": session_id,
+                    "user_message": user_message, "run_kwargs": {"turn_author": turn_author},
+                    "peer_only": True,
+                }, None
             if not isinstance(user_message, str):
                 return None, _error_response("Text required", 400, code="invalid_params")
             from gateway.session_authorities import require_active_authority
@@ -3102,6 +3116,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         handed_off = await self._answer_through_live_bot_chat(ctx)
         if handed_off is not None:
             return handed_off
+        if ctx.get("peer_only"):
+            return _error_response("Owner credential required", 403, code="permission_denied")
         gateway_session_key = ctx["gateway_session_key"]
         session_id = ctx["session_id"]
         history = await self._conversation_history_for_session(session_id)
@@ -3143,6 +3159,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         handed_off = await self._stream_through_live_bot_chat(request, ctx)
         if handed_off is not None:
             return handed_off
+        if ctx.get("peer_only"):
+            return _error_response("Owner credential required", 403, code="permission_denied")
         gateway_session_key, session_id = ctx["gateway_session_key"], ctx["session_id"]
         user_message, runtime_request = ctx["user_message"], ctx["runtime_request"]
         runtime_meta = self._sanitize_runtime_metadata(
