@@ -76,21 +76,36 @@ async def _probe(mode):
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": ordinary}))
     adapter.gateway_runner = runner
     runner.adapters[Platform.API_SERVER] = adapter
-    if mode == "ordinary-handoff":
-        async def handoff(ctx):
-            assert ctx["session_id"] == sid and ctx.get("peer_only") is True
-            return web.json_response({"handoff": True})
-        adapter._answer_through_live_bot_chat = handoff
     app = web.Application(middlewares=[adapter._make_profile_prefix_middleware()])
     app.router.add_post("/api/sessions", adapter._handle_create_session)
     app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
     path, marker = f"/api/sessions/{sid}/chat", "WS_SHARED_SITE_HTTP_PERSIST"
     async with TestClient(TestServer(app)) as client:
         if mode == "ordinary-handoff":
-            r = await client.post(path, json={"message": marker},
-                                  headers={"Authorization": "Bearer " + ordinary})
+            from gateway.platforms.api_server_bot_chat import bot_chat_tip
+            headers = {"Authorization": "Bearer " + ordinary}
+            r = await client.post("/api/sessions", json={"title": "Bot Chat",
+                                  "source": "api_server"}, headers=headers)
+            assert r.status == 201, await r.text()
+            bot_sid = (await r.json())["session"]["id"]
+            assert bot_sid != sid
+            assert store.sessions.get(bot_sid).source != "api_server"
+            assert bot_chat_tip(authority, bot_sid)["id"] == bot_sid
+            r = await client.post(f"/api/sessions/{bot_sid}/chat",
+                                  json={"message": marker}, headers=headers)
             assert r.status == 200, await r.text()
-            assert await r.json() == {"handoff": True}
+            result = await r.json()
+            assert result["object"] == "hermes.session.chat.completion"
+            assert result["session_id"] == bot_sid
+            assert result["delivery_id"]
+            assert "LOCAL_ACK_WS_SHARED" in result["message"]["content"]
+            rows = [m.as_openai_message() for m in
+                    await store.aio.messages.read_conversation(bot_sid)]
+            assert sum(m["role"] == "user" and marker in str(m.get("content"))
+                       for m in rows) == 1
+            assert sum(m["role"] == "assistant" and "LOCAL_ACK_WS_SHARED" in
+                       str(m.get("content")) for m in rows) == 1
+            assert len(store.admissions.list(session_id=bot_sid, pending_only=False)) == 1
             assert not store.admissions.list(session_id=sid, pending_only=False)
             return
         if mode in ("foreign-api", "api-override", "ordinary-api"):
