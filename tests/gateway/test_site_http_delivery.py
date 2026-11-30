@@ -44,6 +44,14 @@ def test_ordinary_api_session_still_runs(tmp_path):
     _run(tmp_path, "ordinary-api")
 
 
+def test_streaming_owner_credentials_and_canonical_handoff(tmp_path):
+    _run(tmp_path, "streaming")
+
+
+def test_site_key_without_live_owner_refused(tmp_path):
+    _run(tmp_path, "absent-owner")
+
+
 async def _probe(mode):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -79,8 +87,82 @@ async def _probe(mode):
     app = web.Application(middlewares=[adapter._make_profile_prefix_middleware()])
     app.router.add_post("/api/sessions", adapter._handle_create_session)
     app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
+    app.router.add_post("/api/sessions/{session_id}/chat/stream",
+                        adapter._handle_session_chat_stream)
     path, marker = f"/api/sessions/{sid}/chat", "WS_SHARED_SITE_HTTP_PERSIST"
     async with TestClient(TestServer(app)) as client:
+        if mode == "absent-owner":
+            # Preserve the existing durable row, but expose it through the real
+            # standalone adapter storage path with no runtime owner attached.
+            adapter.gateway_runner = None
+            adapter._session_db = store
+            assert adapter.gateway_runner is None
+            assert store.sessions.get(sid) is not None
+            before = await store.aio.messages.read_conversation(sid)
+            assert not before
+            r = await client.post(path, json={"message": marker},
+                                  headers={"Authorization": "Bearer " + key})
+            body = await r.text()
+            assert not store.admissions.list(session_id=sid, pending_only=False)
+            assert not await store.aio.messages.read_conversation(sid)
+            assert not peer.requests
+            assert r.status == 409, (r.status, body)
+            assert (await r.json())["error"]["code"] == "profile_mismatch", body
+            return
+        if mode == "streaming":
+            import json
+            from gateway.platforms.api_server_bot_chat import bot_chat_tip
+            site_headers = {"Authorization": "Bearer " + key}
+            ordinary_headers = {"Authorization": "Bearer " + ordinary}
+            path += "/stream"
+            for headers, status in (({}, 401), ({"Authorization": "Bearer wrong-token"}, 401),
+                                    (ordinary_headers, 403)):
+                r = await client.post(path, json={"message": marker}, headers=headers)
+                assert r.status == status, await r.text()
+            api_sid = "api-stream-foreign"
+            r = await client.post("/api/sessions", json={"id": api_sid},
+                                  headers=ordinary_headers)
+            assert r.status == 201, await r.text()
+            before = store.sessions.get(api_sid)
+            assert before.source == "api_server"
+            r = await client.post(f"/api/sessions/{api_sid}/chat/stream",
+                                  json={"message": marker, "model": "unapproved-model",
+                                        "require_model_lock": True}, headers=site_headers)
+            assert r.status == 403, await r.text()
+            assert store.sessions.get(api_sid).model_config == before.model_config
+            assert not store.admissions.list(session_id=api_sid, pending_only=False)
+            assert not await store.aio.messages.read_conversation(api_sid)
+            assert not store.admissions.list(session_id=sid, pending_only=False)
+            assert not await store.aio.messages.read_conversation(sid)
+            r = await client.post("/api/sessions", json={"title": "Bot Chat",
+                                  "source": "api_server"}, headers=ordinary_headers)
+            assert r.status == 201, await r.text()
+            bot_sid = (await r.json())["session"]["id"]
+            assert bot_sid != sid
+            assert store.sessions.get(bot_sid).source != "api_server"
+            assert bot_chat_tip(authority, bot_sid)["id"] == bot_sid
+            r = await client.post(f"/api/sessions/{bot_sid}/chat/stream",
+                                  json={"message": marker}, headers=ordinary_headers)
+            assert r.status == 200, await r.text()
+            assert r.content_type == "text/event-stream"
+            wire = await r.text()
+            completed = [json.loads(line[6:]) for frame in wire.split("\n\n")
+                         if "event: assistant.completed" in frame
+                         for line in frame.splitlines() if line.startswith("data: ")]
+            assert len(completed) == 1, wire
+            assert completed[0]["delivery_id"]
+            assert "LOCAL_ACK_WS_SHARED" in completed[0]["content"]
+            assert "event: run.completed" in wire and "event: done" in wire
+            rows = [m.as_openai_message() for m in
+                    await store.aio.messages.read_conversation(bot_sid)]
+            assert sum(m["role"] == "user" and marker in str(m.get("content"))
+                       for m in rows) == 1
+            assert sum(m["role"] == "assistant" and "LOCAL_ACK_WS_SHARED" in
+                       str(m.get("content")) for m in rows) == 1
+            assert len(store.admissions.list(session_id=bot_sid, pending_only=False)) == 1
+            assert not store.admissions.list(session_id=sid, pending_only=False)
+            # Continue into the existing Site-owner persistence assertions,
+            # now using the streaming URL and a different target session.
         if mode == "ordinary-handoff":
             from gateway.platforms.api_server_bot_chat import bot_chat_tip
             headers = {"Authorization": "Bearer " + ordinary}
