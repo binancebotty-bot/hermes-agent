@@ -97,7 +97,9 @@ async def _probe(mode):
             adapter.gateway_runner = None
             adapter._session_db = store
             assert adapter.gateway_runner is None
-            assert store.sessions.get(sid) is not None
+            session_before = store.sessions.get(sid)
+            assert session_before is not None
+            session_before_fields = session_before.as_session_row()
             before = await store.aio.messages.read_conversation(sid)
             assert not before
             r = await client.post(path, json={"message": marker},
@@ -108,6 +110,8 @@ async def _probe(mode):
             assert not peer.requests
             assert r.status == 409, (r.status, body)
             assert (await r.json())["error"]["code"] == "profile_mismatch", body
+            assert store.sessions.get(sid).as_session_row() == session_before_fields
+            assert adapter.gateway_runner is None
             return
         if mode == "streaming":
             import json
